@@ -268,6 +268,16 @@ function detectBrand(name) {
   return 'Другое';
 }
 
+// Manual Edisson/Etalon cost is the invoice price AFTER the manual 3% discount.
+// The 6% payout is included in cost/profit once. No additional 2% expense.
+function isEdissonEtalon(name) {
+  return /(?:edisson|edison|etalon|эдиссон|эдисон|эталон)/i.test(String(name || ''));
+}
+function invoiceCostWithVanya(name, invoiceCost) {
+  const base = toNumber(invoiceCost);
+  return isEdissonEtalon(name) ? Math.round(base * 1.06 * 100) / 100 : base;
+}
+
 function cleanProductName(value) {
   let text = String(value || '').trim();
   text = text.replace(/\s+/g, ' ');
@@ -1279,7 +1289,7 @@ app.post('/import-kaspi', async (req, res) => {
       const salePrice = Number(item.salePrice || 0);
       const commission = Number(item.commission || 0);
 
-      const totalCost = costPrice * quantity;
+      const totalCost = invoiceCostWithVanya(item.name, costPrice) * quantity;
 
       return {
         date: item.date,
@@ -1293,6 +1303,7 @@ app.post('/import-kaspi', async (req, res) => {
         profit: salePrice - totalCost - commission,
         comment: item.comment || '',
         client: 'Kaspi',
+        batch_id: `KASPI-${item.orderNumber}-EE6`,
       };
     });
 
@@ -1363,7 +1374,7 @@ app.post('/add-sale', async (req, res) => {
         ];
 
     const saleDate = date || todayRu();
-    const batchId = `BATCH-${Date.now()}`;
+    const batchId = `BATCH-${Date.now()}-EE6`;
     const values = [];
     const { data: prices, error: pricesError } = await supabase
       .from('prices')
@@ -1413,7 +1424,7 @@ app.post('/add-sale', async (req, res) => {
     for (const item of sourceItems) {
       const productName = cleanProductName(item.name || item.model || '');
       const qty = Math.max(1, parseInt(item.quantity || 1, 10));
-      const costNumber = toNumber(item.cost);
+      const costNumber = invoiceCostWithVanya(productName, item.cost);
       const priceNumber = toNumber(item.price);
       const priceItem = findPriceItem(productName);
 
@@ -3934,22 +3945,7 @@ if (data.otherProducts && data.otherProducts.length > 0) {
 
 // ================= ДОП. ВЫПЛАТА ВАНЕ: EDISSON / ETALON PDF =================
 // Read-only report. Does not write sales, prices, expenses, or profits.
-app.get('/vanya-discount-report/pdf', async (req, res) => {
-  try {
-    const earliest = '2026-10-20';
-    const validDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s)
-      && !Number.isNaN(Date.parse(`${s}T00:00:00Z`));
-    const requestedFrom = req.query.dateFrom || earliest;
-    const requestedTo = req.query.dateTo || todayRu().split('.').reverse().join('-');
-    if (!validDate(requestedFrom) || !validDate(requestedTo)) {
-      return res.status(400).json({ error: 'Укажите даты в формате YYYY-MM-DD' });
-    }
-    const dateFrom = requestedFrom < earliest ? earliest : requestedFrom;
-    const dateTo = requestedTo;
-    if (dateTo < dateFrom) {
-      return res.status(400).json({ error: 'Дата окончания раньше начала периода' });
-    }
-
+async function buildVanyaReport(dateFrom, dateTo) {
     // View contains only new sales and their original Vanya prices.
     const rows = [];
     const pageSize = 1000;
@@ -3966,35 +3962,102 @@ app.get('/vanya-discount-report/pdf', async (req, res) => {
       if (!data || data.length < pageSize) break;
     }
 
+    const newSales = [];
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await supabase.from('sales')
+        .select('id,date,product,cost,batch_id')
+        .like('batch_id', '%-EE6').order('id', { ascending: true })
+        .range(offset, offset + pageSize - 1);
+      if (error) throw error;
+      newSales.push(...(data || []));
+      if (!data || data.length < pageSize) break;
+    }
+    const newIds = new Set(newSales.map(row => String(row.id)));
+    const reportRows = rows.filter(row => !newIds.has(String(row.sale_id)));
+    for (const sale of newSales) {
+      if (!isEdissonEtalon(sale.product)) continue;
+      const parsed = parseDate(sale.date);
+      if (!parsed) continue;
+      const day = `${parsed.getFullYear()}-${String(parsed.getMonth()+1).padStart(2,'0')}-${String(parsed.getDate()).padStart(2,'0')}`;
+      if (day < dateFrom || day > dateTo) continue;
+      const quantity = String(sale.batch_id || '').startsWith('KASPI-')
+        ? extractQuantity(sale.product)
+        : 1;
+      reportRows.push({brand: detectBrand(sale.product), model: sale.product,
+        original_vanya_price: Math.round(Number(sale.cost) / quantity / 1.06 * 100) / 100,
+        includedInSix: true, quantity});
+    }
     const grouped = new Map();
-    for (const row of rows) {
-      const key = `${row.brand}|${row.model}`;
+    for (const row of reportRows) {
+      const key = `${row.brand}|${row.model}|${row.original_vanya_price}|${!!row.includedInSix}`;
       if (!grouped.has(key)) {
         grouped.set(key, {
           brand: row.brand, model: row.model,
           originalPrice: Number(row.original_vanya_price), qty: 0,
+          includedInSix: !!row.includedInSix,
           bonus: 0,
         });
       }
       const item = grouped.get(key);
-      item.qty += 1; // Each sales row represents a single sold item.
+      const quantity = row.quantity ?? 1;
+      item.qty += quantity;
       // Recalculate the report at the current 2% rate; the database view may contain an outdated bonus.
-      item.bonus += (Number(row.original_vanya_price) || 0) * 0.02;
+      item.bonus += (Number(row.original_vanya_price) || 0) * 0.02 * quantity;
     }
     const items = [...grouped.values()].sort((a, b) =>
       a.brand.localeCompare(b.brand) || a.model.localeCompare(b.model));
     const count = items.reduce((sum, item) => sum + item.qty, 0);
     const totalOriginal = items.reduce((sum, item) => sum + item.originalPrice * item.qty, 0);
     const totalBonus = items.reduce((sum, item) => sum + item.bonus, 0);
+    const includedBonus = items.filter(item => item.includedInSix)
+      .reduce((sum, item) => sum + item.bonus, 0);
+    return {items, count, totalOriginal, totalBonus, includedBonus,
+      legacyBonus: totalBonus - includedBonus};
+}
+
+app.get('/vanya-discount-report', async (req, res) => {
+  try {
+    const dateFrom = req.query.dateFrom || '2026-10-20';
+    const dateTo = req.query.dateTo || todayRu().split('.').reverse().join('-');
+    const valid = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
+      && !Number.isNaN(Date.parse(value + 'T00:00:00Z'));
+    if (!valid(dateFrom) || !valid(dateTo) || dateTo < dateFrom) {
+      return res.status(400).json({error: 'Проверьте даты отчёта'});
+    }
+    res.json(await buildVanyaReport(dateFrom < '2026-10-20' ? '2026-10-20' : dateFrom, dateTo));
+  } catch (error) {
+    res.status(500).json({error: 'Ошибка отчёта Edisson / Etalon'});
+  }
+});
+
+app.get('/vanya-discount-report/pdf', async (req, res) => {
+  try {
+    const earliest = '2026-10-20';
+    const validDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s)
+      && !Number.isNaN(Date.parse(`${s}T00:00:00Z`));
+    const requestedFrom = req.query.dateFrom || earliest;
+    const requestedTo = req.query.dateTo || todayRu().split('.').reverse().join('-');
+    if (!validDate(requestedFrom) || !validDate(requestedTo)) {
+      return res.status(400).json({ error: 'Укажите даты в формате YYYY-MM-DD' });
+    }
+    const dateFrom = requestedFrom < earliest ? earliest : requestedFrom;
+    const dateTo = requestedTo;
+    if (dateTo < dateFrom) {
+      return res.status(400).json({ error: 'Дата окончания раньше начала периода' });
+    }
+
+    const {items, count, totalOriginal, totalBonus, includedBonus, legacyBonus} =
+      await buildVanyaReport(dateFrom, dateTo);
     const fmt = (n) => Number(n).toLocaleString('ru-RU', {
       minimumFractionDigits: 2, maximumFractionDigits: 2,
     }) + ' ₸';
 
     const doc = setupPdf(res, 'vanya-edisson-etalon-report.pdf');
-    let y = drawTop(doc, 'Доп. выплата за Edisson / Etalon',
+    let y = drawTop(doc, 'Edisson / Etalon: расшифровка 2%' ,
       `Период: ${dateFrom} — ${dateTo}  |  Продажи с 20.10.2026`);
     drawCard(doc, 36, y, 166, 'Продано', `${count} шт.`);
-    drawCard(doc, 214, y, 166, 'К выплате Ване', fmt(totalBonus));
+    drawCard(doc, 214, y, 166, '2% уже учтены в новых продажах', fmt(includedBonus));
+    drawCard(doc, 392, y, 166, '2% по старой схеме', fmt(legacyBonus));
     y += 80;
     y = drawSectionTitle(doc, 'Расшифровка по моделям', y);
 
@@ -4013,15 +4076,18 @@ app.get('/vanya-discount-report/pdf', async (req, res) => {
         width: 99, align: 'right',
       });
       y += 30;
-      const perUnitDiscount = item.originalPrice * 0.04;
       const perUnitBonus = item.originalPrice * 0.02;
 
-      const detail = [
-        ['Цена Вани по прайсу (1 шт.)', fmt(item.originalPrice)],
-        ['Вычет 4% (1 шт.)', fmt(perUnitDiscount)],
-        ['Цена Вани после вычета 4% (1 шт.)', fmt(item.originalPrice * 0.96)],
-        ['Доп. выплата Ване 2% (1 шт.)', fmt(perUnitBonus)],
-        ['К выплате Ване (по модели)', fmt(item.bonus)],
+      const detail = item.includedInSix ? [
+        ['Закуп после ручной скидки 3% (1 шт.)', fmt(item.originalPrice)],
+        ['Надбавка 6%, уже включена в себестоимость', fmt(item.originalPrice * 0.06)],
+        ['К перечислению с закупом (1 шт.)', fmt(item.originalPrice * 1.06)],
+        ['Доля 2% внутри 6% (1 шт.), повторно не платить', fmt(perUnitBonus)],
+        ['Доля 2% по модели, уже учтена', fmt(item.bonus)],
+      ] : [
+        ['Старая продажа: исходная цена справочника', fmt(item.originalPrice)],
+        ['Историческое начисление 2% (1 шт.)', fmt(perUnitBonus)],
+        ['Историческое начисление по модели', fmt(item.bonus)],
       ];
       detail.forEach(([label, value], i) => {
         if (i === detail.length - 1) doc.rect(40, y - 2, 511, 18).fill('#EFF6FF');
@@ -4038,8 +4104,14 @@ app.get('/vanya-discount-report/pdf', async (req, res) => {
     doc.fillColor(PDF.dark).fontSize(11).text(`Всего продано: ${count} шт.`, 36, y);
     y += 23;
     doc.fillColor('#1D4ED8').fontSize(15)
-      .text(`ИТОГО К ВЫПЛАТЕ ВАНЕ: ${fmt(totalBonus)}`, 36, y, { width: 523 });
+      .text(`ИТОГО ДОЛЯ 2%: ${fmt(totalBonus)}`, 36, y, { width: 523 });
     y += 32;
+    y = ensurePage(doc, y, 70);
+    doc.fillColor(PDF.gray).fontSize(9).text(
+      'Новые продажи: доля 2% уже входит в надбавку 6% и вычтена из прибыли. ' +
+      'Повторно в расходы не вносить. Старые продажи показаны по прежнему справочнику; ' +
+      'этот отчёт сам по себе не является суммой дополнительного платежа.',
+      36, y, { width: 523 });
     doc.end();
   } catch (error) {
     console.error('Ошибка /vanya-discount-report/pdf:', error);
