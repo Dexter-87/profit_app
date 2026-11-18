@@ -4046,8 +4046,14 @@ app.get('/vanya-discount-report/pdf', async (req, res) => {
       return res.status(400).json({ error: 'Дата окончания раньше начала периода' });
     }
 
-    const {items, count, totalOriginal, totalBonus, includedBonus, legacyBonus} =
-      await buildVanyaReport(dateFrom, dateTo);
+    const {items, count} = await buildVanyaReport(dateFrom, dateTo);
+    const newItems = items.filter(item => item.includedInSix);
+    const oldCount = count - newItems.reduce((sum, item) => sum + item.qty, 0);
+    const totals = newItems.reduce((sum, item) => {
+      sum.purchase += Math.round(item.originalPrice * 100) * item.qty;
+      sum.transfer += Math.round(item.originalPrice * 1.06 * 100) * item.qty;
+      return sum;
+    }, {purchase: 0, transfer: 0});
     const fmt = (n) => Number(n).toLocaleString('ru-RU', {
       minimumFractionDigits: 2, maximumFractionDigits: 2,
     }) + ' ₸';
@@ -4055,9 +4061,9 @@ app.get('/vanya-discount-report/pdf', async (req, res) => {
     const doc = setupPdf(res, 'vanya-edisson-etalon-report.pdf');
     let y = drawTop(doc, 'Отчёт Edisson / Etalon' ,
       `Период: ${dateFrom} — ${dateTo}  |  Продажи с 20.10.2026`);
-    drawCard(doc, 36, y, 166, 'Продано', `${count} шт.`);
-    drawCard(doc, 214, y, 166, '2% · новые продажи', fmt(includedBonus));
-    drawCard(doc, 392, y, 166, '2% · старые продажи', fmt(legacyBonus));
+    drawCard(doc, 36, y, 166, 'Закуп', fmt(totals.purchase / 100));
+    drawCard(doc, 214, y, 166, 'Заработок Вани', fmt((totals.transfer - totals.purchase) / 100));
+    drawCard(doc, 392, y, 166, 'К перечислению', fmt(totals.transfer / 100));
     y += 80;
     y = drawSectionTitle(doc, 'Расшифровка по моделям', y);
 
@@ -4076,18 +4082,14 @@ app.get('/vanya-discount-report/pdf', async (req, res) => {
         width: 99, align: 'right',
       });
       y += 30;
-      const perUnitBonus = item.originalPrice * 0.02;
-
+      const purchase = Math.round(item.originalPrice * 100) * item.qty;
+      const transfer = Math.round(item.originalPrice * 1.06 * 100) * item.qty;
       const detail = item.includedInSix ? [
-        ['Закуп (1 шт.)', fmt(item.originalPrice)],
-        ['Надбавка 6% (1 шт.)', fmt(item.originalPrice * 0.06)],
-        ['К перечислению за шт.', fmt(item.originalPrice * 1.06)],
-        ['Доля Вани 2% (1 шт.)', fmt(perUnitBonus)],
-        ['Доля Вани 2% по модели', fmt(item.bonus)],
+        ['Закуп', fmt(purchase / 100)],
+        ['Заработок Вани (6%)', fmt((transfer - purchase) / 100)],
+        ['К перечислению Ване', fmt(transfer / 100)],
       ] : [
-        ['Цена по старой схеме (1 шт.)', fmt(item.originalPrice)],
-        ['Доля Вани 2% (1 шт.)', fmt(perUnitBonus)],
-        ['Доля Вани 2% по модели', fmt(item.bonus)],
+        ['Старая продажа', ''],
       ];
       detail.forEach(([label, value], i) => {
         if (i === detail.length - 1) doc.rect(40, y - 2, 511, 18).fill('#EFF6FF');
@@ -4101,10 +4103,9 @@ app.get('/vanya-discount-report/pdf', async (req, res) => {
     y = ensurePage(doc, y + 18, 80);
     doc.moveTo(36, y).lineTo(559, y).strokeColor(PDF.line).stroke();
     y += 12;
-    doc.fillColor(PDF.dark).fontSize(11).text(`Всего продано: ${count} шт.`, 36, y);
-    y += 23;
-    doc.fillColor('#1D4ED8').fontSize(15)
-      .text(`ИТОГО ДОЛЯ 2%: ${fmt(totalBonus)}`, 36, y, { width: 523 });
+    doc.fillColor(PDF.dark).fontSize(11).text(
+      `Всего продано: ${count} шт. (по старой схеме: ${oldCount} шт.)`, 36, y
+    );
     doc.end();
   } catch (error) {
     console.error('Ошибка /vanya-discount-report/pdf:', error);
