@@ -4053,11 +4053,11 @@ app.get('/vanya-discount-report/pdf', async (req, res) => {
     }) + ' ₸';
 
     const doc = setupPdf(res, 'vanya-edisson-etalon-report.pdf');
-    let y = drawTop(doc, 'Edisson / Etalon: расшифровка 2%' ,
+    let y = drawTop(doc, 'Отчёт Edisson / Etalon' ,
       `Период: ${dateFrom} — ${dateTo}  |  Продажи с 20.10.2026`);
     drawCard(doc, 36, y, 166, 'Продано', `${count} шт.`);
-    drawCard(doc, 214, y, 166, '2% уже учтены в новых продажах', fmt(includedBonus));
-    drawCard(doc, 392, y, 166, '2% по старой схеме', fmt(legacyBonus));
+    drawCard(doc, 214, y, 166, '2% · новые продажи', fmt(includedBonus));
+    drawCard(doc, 392, y, 166, '2% · старые продажи', fmt(legacyBonus));
     y += 80;
     y = drawSectionTitle(doc, 'Расшифровка по моделям', y);
 
@@ -4079,15 +4079,15 @@ app.get('/vanya-discount-report/pdf', async (req, res) => {
       const perUnitBonus = item.originalPrice * 0.02;
 
       const detail = item.includedInSix ? [
-        ['Закуп после ручной скидки 3% (1 шт.)', fmt(item.originalPrice)],
-        ['Надбавка 6%, уже включена в себестоимость', fmt(item.originalPrice * 0.06)],
-        ['К перечислению с закупом (1 шт.)', fmt(item.originalPrice * 1.06)],
-        ['Доля 2% внутри 6% (1 шт.), повторно не платить', fmt(perUnitBonus)],
-        ['Доля 2% по модели, уже учтена', fmt(item.bonus)],
+        ['Закуп (1 шт.)', fmt(item.originalPrice)],
+        ['Надбавка 6% (1 шт.)', fmt(item.originalPrice * 0.06)],
+        ['К перечислению за шт.', fmt(item.originalPrice * 1.06)],
+        ['Доля Вани 2% (1 шт.)', fmt(perUnitBonus)],
+        ['Доля Вани 2% по модели', fmt(item.bonus)],
       ] : [
-        ['Старая продажа: исходная цена справочника', fmt(item.originalPrice)],
-        ['Историческое начисление 2% (1 шт.)', fmt(perUnitBonus)],
-        ['Историческое начисление по модели', fmt(item.bonus)],
+        ['Цена по старой схеме (1 шт.)', fmt(item.originalPrice)],
+        ['Доля Вани 2% (1 шт.)', fmt(perUnitBonus)],
+        ['Доля Вани 2% по модели', fmt(item.bonus)],
       ];
       detail.forEach(([label, value], i) => {
         if (i === detail.length - 1) doc.rect(40, y - 2, 511, 18).fill('#EFF6FF');
@@ -4105,13 +4105,6 @@ app.get('/vanya-discount-report/pdf', async (req, res) => {
     y += 23;
     doc.fillColor('#1D4ED8').fontSize(15)
       .text(`ИТОГО ДОЛЯ 2%: ${fmt(totalBonus)}`, 36, y, { width: 523 });
-    y += 32;
-    y = ensurePage(doc, y, 70);
-    doc.fillColor(PDF.gray).fontSize(9).text(
-      'Новые продажи: доля 2% уже входит в надбавку 6% и вычтена из прибыли. ' +
-      'Повторно в расходы не вносить. Старые продажи показаны по прежнему справочнику; ' +
-      'этот отчёт сам по себе не является суммой дополнительного платежа.',
-      36, y, { width: 523 });
     doc.end();
   } catch (error) {
     console.error('Ошибка /vanya-discount-report/pdf:', error);
