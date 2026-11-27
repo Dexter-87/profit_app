@@ -4036,6 +4036,82 @@ app.get('/vanya-discount-report', async (req, res) => {
   }
 });
 
+app.get('/vanya-thermex-report/pdf', async (req, res) => {
+  try {
+    const from = req.query.dateFrom || '2026-11-27';
+    const to = req.query.dateTo || todayRu().split('.').reverse().join('-');
+    const valid = value => /^\d{4}-\d{2}-\d{2}$/.test(value);
+    if (!valid(from) || !valid(to) || from > to) {
+      return res.status(400).json({error: 'Проверьте даты отчёта'});
+    }
+
+    const models = new Map();
+    const pageSize = 1000;
+    // First verified sale saved after the automatic 4% rollout.
+    let lastId = 14962;
+    for (;;) {
+      const {data, error} = await supabase.from('sales')
+        .select('id,date,product,cost,batch_id')
+        .gt('id', lastId).like('batch_id', '%-EE6')
+        .order('id').limit(pageSize);
+      if (error) throw error;
+      for (const row of data) {
+        const name = String(row.product || '');
+        const brand = /garanterm|garantem|гарантерм/i.test(name)
+          ? 'Garanterm'
+          : /thermex|termex|термекс|термэх/i.test(name) ? 'Thermex' : '';
+        const date = parseDate(row.date);
+        if (!brand || !date || Number.isNaN(date.getTime())) continue;
+        const day = [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+          .map(part => String(part).padStart(2, '0')).join('-');
+        if (day < from || day > to) continue;
+
+        const isKaspiImport = row.batch_id.startsWith('KASPI-');
+        const quantityMatch = [...name.matchAll(/(\d+)\s*(шт|штук|штуки)/gi)].pop();
+        const quantity = isKaspiImport ? Number(quantityMatch?.[1]) || 1 : 1;
+        const model = isKaspiImport
+          ? name.replace(/\d+\s*(?:штуки|штук|шт)\.?\s*$/i, '').trim()
+          : name;
+        const unitCost = Math.round(toNumber(row.cost) * 100 / quantity);
+        const unitPurchase = Math.round(unitCost / 1.04);
+        const key = brand + ':' + model.toLowerCase();
+        if (!models.has(key)) models.set(key, {brand, model, quantity: 0, purchase: 0, payout: 0});
+        const item = models.get(key);
+        item.quantity += quantity;
+        item.purchase += unitPurchase * quantity;
+        item.payout += (unitCost - unitPurchase) * quantity;
+      }
+      if (data.length < pageSize) break;
+      lastId = data[data.length - 1].id;
+    }
+
+    const items = [...models.values()].sort((a, b) => a.model.localeCompare(b.model));
+    const sum = rows => rows.reduce((total, row) => total + row.payout, 0);
+    const format = cents => (cents / 100).toLocaleString('ru-RU', {
+      minimumFractionDigits: 2, maximumFractionDigits: 2,
+    }) + ' ₸';
+    const doc = setupPdf(res, 'vanya-thermex-garanterm.pdf');
+    let y = drawTop(doc, 'Выплата Ване — Thermex и Garanterm', from + ' — ' + to);
+    drawCard(doc, 36, y, 166, 'Thermex', format(sum(items.filter(row => row.brand === 'Thermex'))));
+    drawCard(doc, 214, y, 166, 'Garanterm', format(sum(items.filter(row => row.brand === 'Garanterm'))));
+    drawCard(doc, 392, y, 166, 'Всего Ване', format(sum(items)));
+    y += 80;
+    if (!items.length) doc.text('За этот период продаж по новой схеме нет.', 36, y);
+    for (const item of items) {
+      y = ensurePage(doc, y, 70);
+      doc.fontSize(11).text(item.model + ' · ' + item.quantity + ' шт.', 36, y, {width: 523});
+      doc.fontSize(10).text('Закуп ' + format(item.purchase) + '   ·   Ване 4% ' + format(item.payout),
+        36, doc.y + 3, {width: 523});
+      y = doc.y + 12;
+    }
+    doc.end();
+  } catch (error) {
+    console.error('Ошибка отчёта Thermex / Garanterm:', error);
+    if (res.headersSent) return res.end();
+    res.status(500).json({error: 'Ошибка отчёта Thermex / Garanterm'});
+  }
+});
+
 app.get('/vanya-discount-report/pdf', async (req, res) => {
   try {
     const earliest = '2026-10-20';
