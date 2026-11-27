@@ -275,7 +275,13 @@ function isEdissonEtalon(name) {
 }
 function invoiceCostWithVanya(name, invoiceCost) {
   const base = toNumber(invoiceCost);
-  return isEdissonEtalon(name) ? Math.round(base * 1.06 * 100) / 100 : base;
+  if (isEdissonEtalon(name)) {
+    return Math.round(base * 1.06 * 100) / 100;
+  }
+  if (/(thermex|termex|garanterm|garantem|термекс|термэх|гарантерм)/i.test(String(name || ''))) {
+    return Math.round(base * 1.04 * 100) / 100;
+  }
+  return base;
 }
 
 function cleanProductName(value) {
